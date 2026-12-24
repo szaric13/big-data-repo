@@ -1,0 +1,51 @@
+# Compose za kontrolnu tačku 1 (profil `standalone`; izvršavač testova je u zasebnom profilu `tests`).
+# NEPROVERENO u razvojnom okruženju bez Dockera. Ispravnost ne zavisi od redosleda pokretanja (servisi se ne uslovljavaju jedan drugim).
+# Docker socket se NIKAD ne montira. `docker compose down` ne briše volumene; briše ih samo `./dbctl reset`.
+services:
+  standalone:
+    profiles: ["standalone"]
+    build:
+      context: .
+      target: standalone
+    image: dlsm-standalone:local
+    hostname: standalone
+    environment:
+      - NODE_ID=standalone
+      - DATA_DIR=/var/lib/dlsm
+      - TEST_MODE=${TEST_MODE:-false}
+      - PUBLIC_PORT=8080
+      - ADMIN_PORT=8082
+      # Bez vrednosti: prosleđuje se samo ako je postavljeno u okruženju (postavljena a prazna promenljiva je greška čvora).
+      - MEMTABLE_MAX_BYTES
+      - COMPACTION_THRESHOLD
+      - DLSM_TEST_BOOTSTRAP_FAILPOINTS_B64
+    volumes:
+      - standalone-data:/var/lib/dlsm
+    ports:
+      - "127.0.0.1:${DLSM_PUBLIC_HOST_PORT:-18080}:8080"
+      - "127.0.0.1:${DLSM_ADMIN_HOST_PORT:-18082}:8082"
+    networks: [dlsm]
+    stop_grace_period: 15s
+
+  student-tests:
+    profiles: ["tests"]
+    build:
+      context: .
+      target: student-tests
+    image: dlsm-student-tests:local
+    # Na Linux-u izveštaji treba da pripadaju korisniku koji je pokrenuo dbctl (dbctl postavlja DBCTL_UID/DBCTL_GID).
+    user: "${DBCTL_UID:-10001}:${DBCTL_GID:-10001}"
+    environment:
+      # Informativno: izvršavač sam pokreće procese-decu sa TEST_MODE=true; dbctl test ga uključuje i ovde.
+      - TEST_MODE=${TEST_MODE:-false}
+      - REPORTS_DIR=/work/reports
+    volumes:
+      - ./reports:/work/reports
+    networks: [dlsm]
+
+networks:
+  # Interna Compose mreža projekta. NIJE `internal: true`: takva mreža bi onemogućila objavljivanje portova na 127.0.0.1.
+  dlsm: {}
+
+volumes:
+  standalone-data: {}

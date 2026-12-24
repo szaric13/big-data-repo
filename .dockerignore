@@ -1,0 +1,7 @@
+target/
+.dbctl-local/
+.git/
+reports/
+docs/
+*.md
+!README.md

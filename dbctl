@@ -1,0 +1,615 @@
+#!/bin/sh
+# dbctl - komanda repozitorijuma za izgradnju, zivotni ciklus, testiranje i pregled (Project_Info 24.2, CP1 32).
+#
+# Podrazumevani rezim je DOCKER (docker compose). Razvojni rezim bez Dockera: DBCTL_LOCAL=1 (pokrece jar direktno).
+# DBCTL_DRY_RUN=1 ispisuje docker komande umesto da ih izvrsava (samo Docker rezim).
+# Strogi POSIX sh: bez bash-izama, bez eval nad ulazom, sve promenljive pod navodnicima, ne zahteva Docker socket u servisima.
+#
+#   ./dbctl build
+#   ./dbctl up standalone | up cluster
+#   ./dbctl down | reset | status | logs [-f]
+#   ./dbctl test checkpoint-1 [--seed N] [--case ID]... [--list] [--url]
+#   ./dbctl inspect manifest | wal [--frames] | sstable <id-ili-fajl> [--records]
+#
+# Povratna vrednost: 0 samo pri uspehu; 2 greska upotrebe; ostalo je neuspeh komande (kod izvrsavaca/inspektora se prosledjuje).
+
+set -eu
+
+# fd 3 = prvobitni stdout: DRY_RUN ispis docker komandi uvek ide na stdout, cak i kad pozivalac preusmeri stdout komande na stderr.
+exec 3>&1
+
+# Git Bash/MSYS ne sme da prevodi argumente koji lice na putanje (npr. -v naziv:/var/lib/dlsm:ro, -cp /opt/dlsm/dlsm.jar).
+MSYS_NO_PATHCONV=1
+MSYS2_ARG_CONV_EXCL='*'
+export MSYS_NO_PATHCONV MSYS2_ARG_CONV_EXCL
+
+ROOT=$(CDPATH='' cd -- "$(dirname -- "$0")" && pwd)
+cd "$ROOT"
+
+COMPOSE_FILE='docker-compose.yml'
+READY_BUDGET_S=20
+HEALTH_BUDGET_S=10
+SERVICE='standalone'
+IMAGE_STANDALONE='dlsm-standalone:local'
+JAR_IN_IMAGE='/opt/dlsm/dlsm.jar'
+VOLUME_MOUNT='/var/lib/dlsm'
+# Ista JVM podesavanja kao u Dockerfile-u i u izvrsavacu testova (DESIGN.md, odeljak o infrastrukturi).
+JVM_FLAGS_SMALL='-XX:+UseSerialGC -XX:TieredStopAtLevel=1'
+
+LOCAL=${DBCTL_LOCAL:-0}
+# Samo razvojni/lokalni rezim: gde izvrsavac pise izvestaje (u Docker rezimu je to uvek ./reports, montiran u kontejner).
+LOCAL_REPORTS_DIR=${DBCTL_REPORTS_DIR:-"$ROOT/reports"}
+DRY=${DBCTL_DRY_RUN:-0}
+JAVA=${DBCTL_JAVA:-java}
+
+log() { printf 'dbctl: %s\n' "$*" >&2; }
+die() { log "error: $*"; exit 1; }
+usage_error() { log "error: $*"; usage >&2; exit 2; }
+
+usage() {
+  cat <<'USAGE'
+usage: ./dbctl <command> [args]
+  build                                  build all required container images (does not start services)
+  up standalone                          start the standalone profile and wait (max 20 s) for /health/ready
+  up cluster                             not part of checkpoint 1 (fails)
+  down                                   stop containers; volumes are kept
+  reset                                  stop and DELETE this project's volumes and temporary reports
+  status                                 machine-readable (JSON) service status, including the Docker health
+  logs [-f]                              print (or follow) service logs; changes no state
+  test checkpoint-1 [--seed N] [--case ID]... [--list] [--url]
+                                         run the student tests (--list prints the 33 IDs and runs nothing;
+                                         --url runs black-box against the standalone service instead of child processes)
+  inspect manifest|wal|sstable <id|file> [--frames|--records]
+                                         offline inspector over the stopped standalone volume (read-only)
+environment: DBCTL_LOCAL=1 (development mode without Docker), DBCTL_DRY_RUN=1 (print docker commands),
+             DBCTL_PROJECT (compose project name, must start with "dlsm-"), DBCTL_UID/DBCTL_GID, TEST_MODE, MEMTABLE_MAX_BYTES,
+             COMPACTION_THRESHOLD, DLSM_PUBLIC_HOST_PORT (default 18080), DLSM_ADMIN_HOST_PORT (default 18082)
+USAGE
+}
+
+case "$LOCAL" in 0|1) ;; *) usage_error "DBCTL_LOCAL must be 0 or 1" ;; esac
+case "$DRY" in 0|1) ;; *) usage_error "DBCTL_DRY_RUN must be 0 or 1" ;; esac
+if [ "$LOCAL" = 1 ] && [ "$DRY" = 1 ]; then
+  usage_error "DBCTL_DRY_RUN prints docker commands and cannot be combined with DBCTL_LOCAL=1"
+fi
+
+now() { date +%s; }
+
+# ---------------------------------------------------------------- docker rezim: pomocne funkcije
+
+# Ime projekta: stabilno po checkout-u (up/down/status/logs/reset/inspect moraju da dele isti projekat).
+project_name() {
+  if [ -n "${DBCTL_PROJECT:-}" ]; then
+    name=$DBCTL_PROJECT
+  else
+    sum=$(printf '%s' "$ROOT" | cksum | cut -d ' ' -f 1)
+    name="dlsm-$sum"
+  fi
+  case "$name" in
+    dlsm-*) ;;
+    *) die "DBCTL_PROJECT must start with 'dlsm-' (got '$name'); reset only ever touches dlsm-* projects" ;;
+  esac
+  case "$name" in
+    *[!a-z0-9_-]*) die "project name '$name' may contain only lowercase letters, digits, '-' and '_'" ;;
+  esac
+  printf '%s' "$name"
+}
+
+# Navodnici za ispis u DRY_RUN rezimu (bezbedno za kopiranje u shell).
+shquote() {
+  case "$1" in
+    '') printf "''" ;;
+    *[!A-Za-z0-9_@%+=:,./-]*) printf "'%s'" "$(printf '%s' "$1" | sed "s/'/'\\\\''/g")" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+docker_cmd() {
+  if [ "$DRY" = 1 ]; then
+    {
+      printf 'docker'
+      for a in "$@"; do printf ' '; shquote "$a"; done
+      printf '\n'
+    } >&3
+    return 0
+  fi
+  docker "$@"
+}
+
+# Isto, ali ishod nije bitan za izlaz (tiho izvrsavanje; u DRY_RUN se komanda ispisuje).
+docker_quiet() {
+  if [ "$DRY" = 1 ]; then docker_cmd "$@"; return 0; fi
+  docker "$@" >/dev/null 2>&1
+}
+
+# Sve komande se izdaju sa oba profila da build/down/ps vide oba servisa; servis se uvek navodi izricito.
+dc() {
+  docker_cmd compose -p "$PROJECT" -f "$COMPOSE_FILE" --profile standalone --profile tests "$@"
+}
+
+need_docker() {
+  if [ "$DRY" = 1 ]; then return 0; fi
+  command -v docker >/dev/null 2>&1 || die "docker was not found on PATH (for development without Docker use DBCTL_LOCAL=1)"
+}
+
+probe_docker() {
+  # exec u kontejneru: slika nema curl, pa se koristi Java ulazna tacka HealthProbe (izlazni kod 0 samo za 200)
+  # shellcheck disable=SC2086
+  docker_quiet compose -p "$PROJECT" -f "$COMPOSE_FILE" --profile standalone --profile tests exec -T "$SERVICE" \
+    java $JVM_FLAGS_SMALL -Xmx32m -cp "$JAR_IN_IMAGE" dlsm.server.HealthProbe
+}
+
+service_running_docker() {
+  if [ "$DRY" = 1 ]; then return 0; fi
+  [ -n "$(dc ps -q "$SERVICE" 2>/dev/null)" ]
+}
+
+# Periodicno ispituje spremnost (ne fiksno spavanje) najvise READY_BUDGET_S sekundi i ispisuje napredak.
+wait_ready() {
+  probe_fn=$1
+  alive_fn=$2
+  start=$(now)
+  log "waiting for $SERVICE readiness (budget ${READY_BUDGET_S} s)"
+  while :; do
+    if "$probe_fn"; then
+      log "$SERVICE is ready after $(($(now) - start)) s"
+      return 0
+    fi
+    if ! "$alive_fn"; then
+      log "$SERVICE is not running any more; see './dbctl logs'"
+      return 1
+    fi
+    elapsed=$(($(now) - start))
+    if [ "$elapsed" -ge "$READY_BUDGET_S" ]; then
+      log "$SERVICE was not ready within ${READY_BUDGET_S} s; see './dbctl logs'"
+      return 1
+    fi
+    log "  not ready yet (${elapsed}/${READY_BUDGET_S} s)"
+    sleep 1
+  done
+}
+
+find_volume() {
+  # Samo volumen ovog projekta: tacna oznaka projekta i imena volumena iz Compose fajla.
+  if [ "$DRY" = 1 ]; then
+    docker_cmd volume ls -q --filter "label=com.docker.compose.project=$PROJECT" --filter 'label=com.docker.compose.volume=standalone-data' >&2
+    printf '%s_standalone-data' "$PROJECT"
+    return 0
+  fi
+  docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT" --filter 'label=com.docker.compose.volume=standalone-data' | head -n 1
+}
+
+ensure_image() {
+  # $1 = servis, $2 = slika; gradi samo ako slika ne postoji (build/up/test ih osvezavaju)
+  if [ "$DRY" = 1 ]; then docker_cmd image inspect "$2"; return 0; fi
+  if docker image inspect "$2" >/dev/null 2>&1; then return 0; fi
+  log "image $2 is missing: building"
+  dc build "$1" >&2
+}
+
+clean_reports() {
+  # "privremeni izvestaji": samo ono sto izvrsavac pravi (checkpoint-*.json i artifacts/); .gitkeep ostaje
+  rdir=reports
+  if [ "$LOCAL" = 1 ]; then rdir=$LOCAL_REPORTS_DIR; fi
+  if [ "$DRY" = 1 ]; then
+    printf 'rm -rf %s/artifacts %s/checkpoint-*.json %s/checkpoint-*.json.tmp\n' "$rdir" "$rdir" "$rdir" >&3
+    return 0
+  fi
+  [ -d "$rdir" ] || return 0
+  rm -rf -- "$rdir/artifacts"
+  for f in "$rdir"/checkpoint-*.json "$rdir"/checkpoint-*.json.tmp; do
+    if [ -e "$f" ]; then rm -f -- "$f"; fi
+  done
+}
+
+# ---------------------------------------------------------------- docker rezim: komande
+
+docker_build() {
+  need_docker
+  dc build >&2
+}
+
+# Docker-ov zdravstveni status kontejnera: healthy | unhealthy | starting | none (slika bez HEALTHCHECK-a ili nema kontejnera).
+health_docker() {
+  if [ "$DRY" = 1 ]; then
+    docker_cmd inspect --format '{{.State.Health.Status}}' "<container of $SERVICE>"
+    printf 'healthy'
+    return 0
+  fi
+  cid=$(dc ps -q "$SERVICE" 2>/dev/null | head -n 1)
+  if [ -z "$cid" ]; then printf 'none'; return 0; fi
+  h=$(docker inspect --format '{{.State.Health.Status}}' "$cid" 2>/dev/null || true)
+  case "$h" in
+    healthy|unhealthy|starting) printf '%s' "$h" ;;
+    *) printf 'none' ;;
+  esac
+}
+
+# Posle sopstvene provere spremnosti ceka jos najvise HEALTH_BUDGET_S da Docker prijavi "healthy". Neuspeh je samo
+# upozorenje: izlazni kod odlucuje iskljucivo sopstvena provera (/health/ready).
+wait_healthy() {
+  start=$(now)
+  while :; do
+    h=$(health_docker)
+    case "$h" in
+      healthy|none)
+        log "container health: $h"
+        return 0
+        ;;
+      unhealthy)
+        log "warning: Docker reports the container as unhealthy (own readiness check passed); see './dbctl logs'"
+        return 0
+        ;;
+    esac
+    if [ $(($(now) - start)) -ge "$HEALTH_BUDGET_S" ]; then
+      log "warning: Docker health status is still '$h' after ${HEALTH_BUDGET_S} s (own readiness check passed)"
+      return 0
+    fi
+    log "  waiting for Docker health status (now: $h)"
+    sleep 1
+  done
+}
+
+docker_up() {
+  need_docker
+  dc up -d --build "$SERVICE" >&2
+  wait_ready probe_docker service_running_docker || return 1
+  wait_healthy
+}
+
+docker_down() {
+  need_docker
+  dc down --remove-orphans >&2
+}
+
+docker_reset() {
+  need_docker
+  dc down -v --remove-orphans >&2
+  # Zaostali volumeni samo ovog projekta (tacna oznaka); nikad filter po imenu ni "prune".
+  if [ "$DRY" = 1 ]; then
+    docker_cmd volume ls -q --filter "label=com.docker.compose.project=$PROJECT"
+    docker_cmd volume rm "<each volume listed above>"
+  else
+    vols=$(docker volume ls -q --filter "label=com.docker.compose.project=$PROJECT")
+    for v in $vols; do
+      docker volume rm "$v" >&2
+    done
+  fi
+  clean_reports
+  log "project $PROJECT: volumes and temporary reports removed"
+}
+
+docker_status() {
+  need_docker
+  raw=$(dc ps -a --format json)
+  # Compose (zavisno od verzije) ispisuje niz ili JSON Lines; oba se normalizuju u jedan JSON niz.
+  case "$raw" in
+    '') services='[]' ;;
+    '['*) services=$raw ;;
+    *) services="[$(printf '%s\n' "$raw" | paste -s -d , -)]" ;;
+  esac
+  running=false
+  if service_running_docker; then running=true; fi
+  health=$(health_docker)
+  printf '{"mode":"docker","project":"%s","service":"standalone","running":%s,"health":"%s","services":%s}\n' \
+    "$PROJECT" "$running" "$health" "$services"
+}
+
+docker_logs() {
+  need_docker
+  if [ "$1" = 1 ]; then
+    dc logs --no-color --follow
+  else
+    dc logs --no-color
+  fi
+}
+
+docker_test() {
+  # $1 = 1 ako je --url; ostali argumenti idu izvrsavacu
+  use_url=$1
+  shift
+  need_docker
+  mkdir -p reports
+  TEST_MODE=true
+  export TEST_MODE
+  # Samo na Linux-u izvestaji pripadaju korisniku koji je pokrenuo dbctl. Na Windows-u/macOS-u (Git Bash daje uid koji
+  # slika ne poznaje) vazi 10001:10001. Vrednosti koje korisnik zada (DBCTL_UID, DBCTL_GID) imaju prednost.
+  host_os=${DBCTL_UNAME:-$(uname -s)}
+  if [ "$host_os" = Linux ]; then
+    DBCTL_UID=${DBCTL_UID:-$(id -u)}
+    DBCTL_GID=${DBCTL_GID:-$(id -g)}
+  else
+    DBCTL_UID=${DBCTL_UID:-10001}
+    DBCTL_GID=${DBCTL_GID:-10001}
+  fi
+  export DBCTL_UID DBCTL_GID
+  if [ "$DRY" = 1 ]; then printf '# env: DBCTL_UID=%s DBCTL_GID=%s TEST_MODE=%s\n' "$DBCTL_UID" "$DBCTL_GID" "$TEST_MODE" >&3; fi
+  if [ "$use_url" = 1 ]; then
+    # Black-box prema Compose servisu `standalone` (mora imati TEST_MODE=true; ovde se pokrece/ponovo stvara sa njim).
+    docker_up
+    dc build "$IMAGE_TESTS_SERVICE" >&2
+    rc=0
+    dc run --rm --no-deps -T "$IMAGE_TESTS_SERVICE" --public-url "http://$SERVICE:8080" --admin-url "http://$SERVICE:8082" "$@" || rc=$?
+    return "$rc"
+  fi
+  # Jedinstven projekat po pokretanju: nikad ne dira volumene ni mrezu zivotnog ciklusa (up/down/reset).
+  PROJECT="$PROJECT-t$(now)-$$"
+  trap 'dc down --remove-orphans >/dev/null 2>&1 || true' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  dc build "$IMAGE_TESTS_SERVICE" >&2
+  rc=0
+  dc run --rm --no-deps -T "$IMAGE_TESTS_SERVICE" "$@" || rc=$?
+  return "$rc"
+}
+
+docker_inspect() {
+  need_docker
+  vol=$(find_volume)
+  [ -n "$vol" ] || die "no data volume for project $PROJECT (start the service once with './dbctl up standalone')"
+  if service_running_docker && [ "$DRY" != 1 ]; then
+    log "warning: the standalone service is running; inspecting its volume read-only anyway (the result may be inconsistent; stop it with './dbctl down' for a reliable view)"
+  fi
+  ensure_image "$SERVICE" "$IMAGE_STANDALONE"
+  # shellcheck disable=SC2086
+  docker_cmd run --rm --network none -v "$vol:$VOLUME_MOUNT:ro" --entrypoint java "$IMAGE_STANDALONE" \
+    $JVM_FLAGS_SMALL -cp "$JAR_IN_IMAGE" dlsm.tools.Inspect "$@" --data-dir "$VOLUME_MOUNT"
+}
+
+# ---------------------------------------------------------------- lokalni (razvojni) rezim
+
+LOCAL_DIR=${DBCTL_LOCAL_DIR:-"$ROOT/.dbctl-local"}
+LOCAL_PUBLIC_PORT=${DBCTL_LOCAL_PUBLIC_PORT:-18080}
+LOCAL_ADMIN_PORT=${DBCTL_LOCAL_ADMIN_PORT:-18082}
+LOCAL_MARKER='.dbctl-local'
+
+local_cp() {
+  if [ -n "${DBCTL_CLASSPATH:-}" ]; then
+    printf '%s' "$DBCTL_CLASSPATH"
+  else
+    printf '%s' "$ROOT/target/classes"
+  fi
+}
+
+local_need_classes() {
+  if [ -z "${DBCTL_CLASSPATH:-}" ] && [ ! -d "$ROOT/target/classes/dlsm/server" ]; then
+    die "no compiled classes in target/classes (run './dbctl build' with DBCTL_LOCAL=1 first)"
+  fi
+}
+
+local_pid() {
+  # ispisuje PID ako je proces zaista ziv, inace nista
+  if [ -f "$LOCAL_DIR/pid" ]; then
+    p=$(cat "$LOCAL_DIR/pid")
+    case "$p" in
+      ''|*[!0-9]*) return 0 ;;
+    esac
+    if kill -0 "$p" 2>/dev/null; then printf '%s' "$p"; fi
+  fi
+  return 0
+}
+
+local_alive() { [ -n "$(local_pid)" ]; }
+
+local_probe() {
+  # shellcheck disable=SC2086
+  ADMIN_PORT=$LOCAL_ADMIN_PORT "$JAVA" $JVM_FLAGS_SMALL -Xmx32m -cp "$(local_cp)" dlsm.server.HealthProbe >/dev/null 2>&1
+}
+
+local_build() {
+  mvn_cmd=${DBCTL_MVN:-}
+  if [ -z "$mvn_cmd" ]; then
+    if [ -x "$ROOT/mvnw" ]; then mvn_cmd="$ROOT/mvnw"; else mvn_cmd=mvn; fi
+  fi
+  log "building with $mvn_cmd (tests are skipped; run them with '$mvn_cmd test')"
+  "$mvn_cmd" -B -ntp -DskipTests package >&2
+}
+
+local_up() {
+  local_need_classes
+  mkdir -p "$LOCAL_DIR/data"
+  : > "$LOCAL_DIR/$LOCAL_MARKER"
+  if local_alive; then
+    log "standalone is already running (pid $(local_pid))"
+  else
+    log "starting standalone (development mode): data $LOCAL_DIR/data, ports $LOCAL_PUBLIC_PORT/$LOCAL_ADMIN_PORT"
+    # shellcheck disable=SC2086
+    NODE_ID=standalone DATA_DIR="$LOCAL_DIR/data" PUBLIC_PORT=$LOCAL_PUBLIC_PORT ADMIN_PORT=$LOCAL_ADMIN_PORT \
+      TEST_MODE="${TEST_MODE:-false}" \
+      nohup "$JAVA" $JVM_FLAGS_SMALL -cp "$(local_cp)" dlsm.server.Main >>"$LOCAL_DIR/server.log" 2>&1 </dev/null &
+    echo "$!" > "$LOCAL_DIR/pid"
+  fi
+  wait_ready local_probe local_alive
+}
+
+local_down() {
+  pid=$(local_pid)
+  if [ -z "$pid" ]; then
+    log "standalone is not running"
+    rm -f -- "$LOCAL_DIR/pid"
+    return 0
+  fi
+  log "stopping standalone (pid $pid, SIGTERM); data is kept"
+  kill -TERM "$pid" 2>/dev/null || true
+  waited=0
+  while kill -0 "$pid" 2>/dev/null && [ "$waited" -lt 15 ]; do
+    sleep 1
+    waited=$((waited + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    log "no exit after 15 s: SIGKILL (durability does not depend on a clean shutdown)"
+    kill -KILL "$pid" 2>/dev/null || true
+  fi
+  rm -f -- "$LOCAL_DIR/pid"
+}
+
+local_reset() {
+  local_down
+  # Brise se samo ono sto je dbctl sam napravio, i samo ako direktorijum nosi nasu oznaku.
+  if [ -f "$LOCAL_DIR/$LOCAL_MARKER" ]; then
+    rm -rf -- "$LOCAL_DIR/data" "$LOCAL_DIR/server.log"
+  elif [ -e "$LOCAL_DIR" ]; then
+    log "warning: $LOCAL_DIR has no $LOCAL_MARKER marker; nothing deleted there"
+  fi
+  clean_reports
+  log "development state and temporary reports removed"
+}
+
+json_escape() { printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g'; }
+
+local_status() {
+  pid=$(local_pid)
+  running=false
+  ready=false
+  pidjson=null
+  health=none
+  if [ -n "$pid" ]; then
+    running=true
+    pidjson=$pid
+    health=starting
+    if local_probe; then ready=true; health=healthy; fi
+  fi
+  printf '{"mode":"local","service":"standalone","running":%s,"ready":%s,"health":"%s","pid":%s,"publicPort":%s,"adminPort":%s,"dataDir":"%s"}\n' \
+    "$running" "$ready" "$health" "$pidjson" "$LOCAL_PUBLIC_PORT" "$LOCAL_ADMIN_PORT" "$(json_escape "$LOCAL_DIR/data")"
+}
+
+local_logs() {
+  [ -f "$LOCAL_DIR/server.log" ] || die "no log yet ($LOCAL_DIR/server.log); start the service with './dbctl up standalone'"
+  if [ "$1" = 1 ]; then tail -n 200 -f "$LOCAL_DIR/server.log"; else cat "$LOCAL_DIR/server.log"; fi
+}
+
+local_test() {
+  use_url=$1
+  shift
+  local_need_classes
+  mkdir -p "$LOCAL_REPORTS_DIR"
+  REPORTS_DIR=$LOCAL_REPORTS_DIR
+  export REPORTS_DIR
+  TEST_MODE=true
+  export TEST_MODE
+  if [ "$use_url" = 1 ]; then
+    local_up
+    "$JAVA" -cp "$(local_cp)" dlsm.studenttests.Main --server-classpath "$(local_cp)" \
+      --public-url "http://127.0.0.1:$LOCAL_PUBLIC_PORT" --admin-url "http://127.0.0.1:$LOCAL_ADMIN_PORT" "$@"
+  else
+    "$JAVA" -cp "$(local_cp)" dlsm.studenttests.Main --server-classpath "$(local_cp)" "$@"
+  fi
+}
+
+local_inspect() {
+  local_need_classes
+  if local_alive; then
+    log "warning: the standalone service is running; inspecting its data directory read-only anyway (the result may be inconsistent)"
+  fi
+  "$JAVA" -cp "$(local_cp)" dlsm.tools.Inspect "$@" --data-dir "$LOCAL_DIR/data"
+}
+
+# ---------------------------------------------------------------- razvrstavanje komandi
+
+IMAGE_TESTS_SERVICE='student-tests'
+
+if [ "$LOCAL" = 0 ]; then
+  PROJECT=$(project_name)
+fi
+
+[ $# -ge 1 ] || usage_error "missing command"
+cmd=$1
+shift
+
+case "$cmd" in
+  help|-h|--help)
+    usage
+    exit 0
+    ;;
+  build)
+    [ $# -eq 0 ] || usage_error "build takes no arguments"
+    if [ "$LOCAL" = 1 ]; then local_build; else docker_build; fi
+    ;;
+  up)
+    [ $# -eq 1 ] || usage_error "up needs exactly one target: standalone"
+    case "$1" in
+      standalone)
+        if [ "$LOCAL" = 1 ]; then local_up; else docker_up; fi
+        ;;
+      cluster)
+        log "up cluster is not part of checkpoint 1 (no Raft, partitions or replication yet)"
+        exit 1
+        ;;
+      *) usage_error "unknown target '$1' (expected: standalone)" ;;
+    esac
+    ;;
+  down)
+    [ $# -eq 0 ] || usage_error "down takes no arguments"
+    if [ "$LOCAL" = 1 ]; then local_down; else docker_down; fi
+    ;;
+  reset)
+    [ $# -eq 0 ] || usage_error "reset takes no arguments"
+    if [ "$LOCAL" = 1 ]; then local_reset; else docker_reset; fi
+    ;;
+  status)
+    [ $# -eq 0 ] || usage_error "status takes no arguments"
+    if [ "$LOCAL" = 1 ]; then local_status; else docker_status; fi
+    ;;
+  logs)
+    follow=0
+    case $# in
+      0) ;;
+      1)
+        case "$1" in
+          -f|--follow) follow=1 ;;
+          *) usage_error "unknown logs option '$1'" ;;
+        esac
+        ;;
+      *) usage_error "logs takes at most one option (-f)" ;;
+    esac
+    if [ "$LOCAL" = 1 ]; then local_logs "$follow"; else docker_logs "$follow"; fi
+    ;;
+  test)
+    [ $# -ge 1 ] || usage_error "test needs a checkpoint (checkpoint-1)"
+    suite=$1
+    shift
+    case "$suite" in
+      checkpoint-1) ;;
+      checkpoint-2|checkpoint-3)
+        log "$suite is not part of this checkpoint"
+        exit 1
+        ;;
+      *) usage_error "unknown checkpoint '$suite' (expected: checkpoint-1)" ;;
+    esac
+    use_url=0
+    is_list=0
+    n=$#
+    i=0
+    while [ "$i" -lt "$n" ]; do
+      a=$1
+      shift
+      i=$((i + 1))
+      case "$a" in
+        --seed|--case)
+          [ "$i" -lt "$n" ] || usage_error "$a needs a value"
+          v=$1
+          shift
+          i=$((i + 1))
+          set -- "$@" "$a" "$v"
+          ;;
+        --list) is_list=1; set -- "$@" "$a" ;;
+        --url) use_url=1 ;;
+        *) usage_error "unknown test option '$a'" ;;
+      esac
+    done
+    if [ "$is_list" = 1 ]; then use_url=0; fi   # --list nikad ne pokrece servis
+    if [ "$LOCAL" = 1 ]; then local_test "$use_url" "$@"; else docker_test "$use_url" "$@"; fi
+    ;;
+  inspect)
+    [ $# -ge 1 ] || usage_error "inspect needs manifest, wal or sstable"
+    sub=$1
+    shift
+    case "$sub" in
+      manifest|wal) ;;
+      sstable) [ $# -ge 1 ] || usage_error "inspect sstable needs <table-id-or-file>" ;;
+      *) usage_error "unknown inspect command '$sub' (expected: manifest, wal, sstable)" ;;
+    esac
+    if [ "$LOCAL" = 1 ]; then local_inspect "$sub" "$@"; else docker_inspect "$sub" "$@"; fi
+    ;;
+  *) usage_error "unknown command '$cmd'" ;;
+esac

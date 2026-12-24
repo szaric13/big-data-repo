@@ -1,0 +1,37 @@
+--- a/src/main/java/dlsm/engine/Engine.java
++++ b/src/main/java/dlsm/engine/Engine.java
+@@ -475,6 +475,14 @@
+      * tek onda se stara tabela zamrzne i par se zameni. Ako stvaranje ne uspe, stari par ostaje trenutan.
+      */
+     private void rotateLocked(String requestId) {
++        rotateLocked(requestId, true);
++    }
++
++    /**
++     * @param scheduleWorker {@code false} za ručni flush: pozivalac sam izvršava flush pod {@code maintenanceLock}-om, pa pozadinski
++     *                       radnik ne sme da ponovi neuspeli flush pre nego što pozivalac vidi grešku (tests/12_FLS.md, FLS-005)
++     */
++    private void rotateLocked(String requestId, boolean scheduleWorker) {
+         long newId = nextWalId++;      // ID se rezerviše i ako stvaranje ne uspe: praznine su dozvoljene
+         WalWriter newWal;
+         try {
+@@ -509,7 +517,9 @@
+             // Rotacija je završena, SSTable još nije izgrađena; greška hook-a ne sme da preskoči zakazivanje flush-a.
+             failpoints.hit(Failpoints.ROTATION_AFTER_SWITCH_BEFORE_FLUSH, requestId, Failpoints.KEY_WAL_SEGMENT_ID, newId);
+         } finally {
+-            scheduleFlush();
++            if (scheduleWorker) {
++                scheduleFlush();
++            }
+         }
+     }
+ 
+@@ -979,7 +989,7 @@
+                     }
+                     // Ručni flush rotira kao svoj prvi korak: hook-ovi rotacije (B = flush) vide FLUSH/CAPTURE.
+                     board.maintenance(MaintenanceOperation.FLUSH, MaintenancePhase.CAPTURE, manualTarget, List.of());
+-                    rotateLocked(null);
++                    rotateLocked(null, false);        // ručni flush sam izvršava posao: bez pozadinskog ponavljanja posle greške
+                 }
+                 frozen = immutable;
+                 tableId = tableIds.allocate();

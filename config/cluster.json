@@ -1,0 +1,11 @@
+{
+  "mode": "standalone",
+  "nodes": [
+    {
+      "id": "standalone",
+      "publicPort": 8080,
+      "adminPort": 8082,
+      "dataDir": "/var/lib/dlsm"
+    }
+  ]
+}
